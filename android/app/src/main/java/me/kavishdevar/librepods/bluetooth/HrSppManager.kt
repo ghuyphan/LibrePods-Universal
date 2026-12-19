@@ -155,7 +155,6 @@ class HrSppManager(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
-    private val txMutex = Mutex()
     private val atMutex = Mutex()
     private val waiters = CopyOnWriteArrayList<PendingLineWaiter>()
     private val kvCache = ConcurrentHashMap<String, String>()
@@ -166,6 +165,7 @@ class HrSppManager(
     @Volatile private var outputStream: OutputStream? = null
     @Volatile private var isConnected = false
     @Volatile private var isVerifiedHr = false
+    @Volatile private var callbacksFired = false
     @Volatile private var lastRxAt = 0L
     @Volatile private var lastBatteryKey = -1L
     @Volatile private var lastAncMode = -1
@@ -180,21 +180,20 @@ class HrSppManager(
 
     @SuppressLint("MissingPermission")
     fun connectAsync(adapter: BluetoothAdapter, device: BluetoothDevice) {
-        if (isConnected) return
-        if (!connecting.compareAndSet(false, true)) return
+        if (isConnected || !connecting.compareAndSet(false, true)) return
         BluetoothConnectionManager.isConnecting.value = true
 
         scope.launch {
             var active: BluetoothSocket? = null
             try {
-                adapter.cancelDiscovery()
+                runCatching { adapter.cancelDiscovery() }
                 active = device.createRfcommSocketToServiceRecord(SPP_UUID)
                 active.connect()
                 startSession(active, device)
             } catch (e: Exception) {
                 Log.w(TAG, "HR SPP connect failed for ${device.address}: ${e.message}")
                 runCatching { active?.close() }
-                if (socket == null || socket === active) cleanupState()
+                if (active != null) cleanupState(expectedSocket = active, clearConnecting = false)
                 onProbeFailed?.invoke(device, e.localizedMessage ?: "SPP connection failed")
             } finally {
                 connecting.set(false)
@@ -212,6 +211,7 @@ class HrSppManager(
             outputStream = outStream
             isConnected = true
             isVerifiedHr = false
+            callbacksFired = false
             kvCache.clear()
         }
         startReader(active)
@@ -225,48 +225,56 @@ class HrSppManager(
             return
         }
 
-        isVerifiedHr = true
-        BluetoothConnectionManager.airohaSocket = active
-        BluetoothConnectionManager.airohaConnected = true
-        BluetoothConnectionManager.isConnecting.value = false
-        callbacks.onConnected(device)
-        startBatteryPolling()
+        val shouldNotify = synchronized(stateLock) {
+            if (isConnected && socket === active) {
+                isVerifiedHr = true
+                callbacksFired = true
+                BluetoothConnectionManager.airohaSocket = active
+                BluetoothConnectionManager.airohaConnected = true
+                BluetoothConnectionManager.isConnecting.value = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldNotify) {
+            callbacks.onConnected(device)
+            startBatteryPolling()
+        }
     }
 
     private fun startReader(active: BluetoothSocket) {
         readerJob?.cancel()
         readerJob = scope.launch {
             val stream = inputStream ?: return@launch
-            val buffer = ByteArray(1024)
-            val lineBuf = StringBuilder(256)
+            val chunk = ByteArray(1024)
+            var lineBuf = ByteArray(512)
+            var lineLen = 0
             try {
                 while (isConnected && socket === active) {
-                    val read = stream.read(buffer)
+                    val read = stream.read(chunk)
                     if (read <= 0) break
                     lastRxAt = System.currentTimeMillis()
-                    lineBuf.append(String(buffer, 0, read, Charsets.UTF_8))
-
-                    var idx = 0
-                    while (idx < lineBuf.length) {
-                        val c = lineBuf[idx]
-                        if (c == '\r' || c == '\n') {
-                            if (idx > 0) {
-                                val line = lineBuf.substring(0, idx).trim()
+                    for (i in 0 until read) {
+                        val b = chunk[i]
+                        if (b == '\r'.code.toByte() || b == '\n'.code.toByte()) {
+                            if (lineLen > 0) {
+                                val line = String(lineBuf, 0, lineLen, Charsets.UTF_8).trim()
+                                lineLen = 0
                                 if (line.isNotEmpty()) handleLine(line)
                             }
-                            lineBuf.delete(0, idx + 1)
-                            idx = 0
+                        } else if (lineLen < 2048) {
+                            if (lineLen == lineBuf.size) lineBuf = lineBuf.copyOf(lineBuf.size * 2)
+                            lineBuf[lineLen++] = b
                         } else {
-                            idx++
+                            lineLen = 0 // drop runaway line
                         }
                     }
-                    if (lineBuf.length > 2048) lineBuf.setLength(0)
                 }
             } catch (e: Exception) {
                 logd { "Reader stopped: ${e.message}" }
             } finally {
-                val wasVerified = isVerifiedHr
-                if (cleanupState(active) && wasVerified) {
+                if (cleanupState(active)) {
                     callbacks.onDisconnected()
                 }
             }
@@ -399,6 +407,22 @@ class HrSppManager(
         }
     }
 
+    /** Persists a Bluetooth rename via `AT+CA=<name>` and checks echo/readback. */
+    fun rename(name: String): Boolean {
+        if (!isConnected || !isVerifiedHr) return false
+        val clean = name.trim()
+        if (clean.isEmpty() || clean.length > 32 || clean.any { it.code < 0x20 || it.code == 0x7F }) {
+            Log.w(TAG, "Rejecting invalid HR rename value (len=${clean.length})")
+            return false
+        }
+        scope.launch {
+            val confirmed = safeQuery("AT+CA=$clean", "CA=", 600)
+                ?: safeQuery("AT+CA", "CA=", 1000)
+            Log.i(TAG, "HR rename sent: '$clean' (confirmed='${confirmed ?: "no-echo"}')")
+        }
+        return true
+    }
+
     fun handleOutgoingControlCommand(identifier: Byte, value: ByteArray): Boolean {
         if (!isConnected) return false
         val id = ControlCommandIdentifiers.fromByte(identifier) ?: return true
@@ -419,14 +443,14 @@ class HrSppManager(
                     val mask = v0 and 0x0F
                     if (mask != 0) {
                         ancCycleMask = mask
-                        sendLine("AT+CI=$keyLeft,$keyRight,$mask")
+                        sendCommand("AT+CI=$keyLeft,$keyRight,$mask")
                     }
                 }
                 ControlCommandIdentifiers.EAR_DETECTION_CONFIG -> {
-                    sendLine("AT+CD=${if (v0 == 1) 1 else 0}")
+                    sendCommand("AT+CD=${if (v0 == 1) 1 else 0}")
                 }
                 ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG -> if (supportsConversationAwareness) {
-                    sendLine("AT+VAD=${if (v0 == 1) 1 else 0}")
+                    sendCommand("AT+VAD=${if (v0 == 1) 1 else 0}")
                 }
                 else -> logd { "Ignoring unsupported HR command: $id" }
             }
@@ -450,9 +474,7 @@ class HrSppManager(
         val (lLvl, lSt) = unpackBattery(parts.getOrNull(0))
         val (rLvl, rSt) = unpackBattery(parts.getOrNull(1))
         val (cLvl, cSt) = unpackBattery(parts.getOrNull(2))
-        val key = (lLvl.toLong() shl 40) or (lSt.toLong() shl 32) or
-            (rLvl.toLong() shl 24) or (rSt.toLong() shl 16) or
-            (cLvl.toLong() shl 8) or cSt.toLong()
+        val key = AirohaRaceManager.packBatteryKey(lLvl, lSt, rLvl, rSt, cLvl, cSt)
         if (key == lastBatteryKey) return
         lastBatteryKey = key
         Log.i(TAG, "Battery: L=$lLvl%($lSt) R=$rLvl%($rSt) Case=$cLvl%($cSt)")
@@ -478,17 +500,19 @@ class HrSppManager(
         return if (idx >= 0) line.substring(idx + prefix.length).trim() else null
     }
 
-    private suspend fun sendLine(cmd: String): Boolean = txMutex.withLock {
-        try {
-            val out = outputStream ?: return@withLock false
-            logd { "TX: $cmd" }
-            out.write("$cmd\r\n".toByteArray(Charsets.UTF_8))
-            out.flush()
-            true
-        } catch (e: Exception) {
-            logd { "TX failed: ${e.message}" }
-            false
-        }
+    private suspend fun sendCommand(cmd: String): Boolean = atMutex.withLock {
+        writeLineLocked(cmd)
+    }
+
+    private fun writeLineLocked(cmd: String): Boolean = try {
+        val out = outputStream ?: return false
+        logd { "TX: $cmd" }
+        out.write("$cmd\r\n".toByteArray(Charsets.UTF_8))
+        out.flush()
+        true
+    } catch (e: Exception) {
+        logd { "TX failed: ${e.message}" }
+        false
     }
 
     private suspend fun sendAt(cmd: String, expectedPrefix: String, timeoutMs: Long): String? =
@@ -496,7 +520,7 @@ class HrSppManager(
             val deferred = CompletableDeferred<String>()
             val waiter = PendingLineWaiter(expectedPrefix, deferred)
             waiters.add(waiter)
-            if (!sendLine(cmd)) {
+            if (!writeLineLocked(cmd)) {
                 waiters.remove(waiter)
                 return@withLock null
             }
@@ -507,11 +531,14 @@ class HrSppManager(
             }
         }
 
-    private fun cleanupState(expectedSocket: BluetoothSocket? = null): Boolean {
+    private fun cleanupState(expectedSocket: BluetoothSocket? = null, clearConnecting: Boolean = true): Boolean {
         synchronized(stateLock) {
-            if (expectedSocket != null && socket !== expectedSocket) return false
+            val cur = socket
+            if (expectedSocket != null && cur !== expectedSocket) return false
+            val shouldNotify = callbacksFired
             isConnected = false
             isVerifiedHr = false
+            callbacksFired = false
             lastBatteryKey = -1L
             lastAncMode = -1
             pollJob?.cancel()
@@ -519,16 +546,16 @@ class HrSppManager(
             waiters.forEach { it.deferred.cancel() }
             waiters.clear()
             kvCache.clear()
-            if (BluetoothConnectionManager.airohaSocket === socket) {
+            if (cur != null && BluetoothConnectionManager.airohaSocket === cur) {
                 BluetoothConnectionManager.airohaConnected = false
                 BluetoothConnectionManager.airohaSocket = null
                 BluetoothConnectionManager.replicaVendorLabel.value = null
             }
-            BluetoothConnectionManager.isConnecting.value = false
+            if (clearConnecting) BluetoothConnectionManager.isConnecting.value = false
             socket = null
             inputStream = null
             outputStream = null
-            return true
+            return shouldNotify
         }
     }
 

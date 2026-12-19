@@ -401,6 +401,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             (airohaRaceManager?.handleOutgoingControlCommand(id, value) == true) ||
                 (hrSppManager?.handleOutgoingControlCommand(id, value) == true)
         }
+        aacpManager.renameHandler = { name ->
+            (airohaRaceManager?.rename(name) == true) ||
+                (hrSppManager?.rename(name) == true)
+        }
 
         attManager = ATTManagerv2()
 
@@ -3346,6 +3350,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        aacpManager.airohaCommandHandler = null
+        aacpManager.renameHandler = null
         airohaRaceManager?.destroy()
         hrSppManager?.destroy()
         clearPacketLogs()

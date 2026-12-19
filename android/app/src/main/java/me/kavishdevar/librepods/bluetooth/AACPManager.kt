@@ -208,6 +208,7 @@ class AACPManager {
     var customEqCallback: ((CustomEq) -> Unit)? = null
 
     var airohaCommandHandler: ((identifier: Byte, value: ByteArray) -> Boolean)? = null
+    var renameHandler: ((name: String) -> Boolean)? = null
 
     fun injectDeviceInformation(info: AirPodsInformation) {
         callback?.onDeviceInformationReceived(info)
@@ -788,6 +789,9 @@ class AACPManager {
     }
 
     fun sendRename(name: String): Boolean {
+        if (BluetoothConnectionManager.airohaConnected) {
+            return renameHandler?.invoke(name) ?: false
+        }
         return sendDataPacket(createRenamePacket(name))
     }
 

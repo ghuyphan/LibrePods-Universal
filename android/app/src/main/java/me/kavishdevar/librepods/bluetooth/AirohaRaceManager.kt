@@ -76,7 +76,11 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
 
         private const val CMD_GET_SDK_VERSION = 0x0301
         private const val CMD_NVKEY_READ = 0x0A00
+        private const val CMD_NVKEY_WRITE = 0x0A01
         private const val CMD_TWS_GET_BATTERY = 0x0CD6
+        private const val CMD_RELAY_GET_AVA_DST = 0x0D00
+        private const val CMD_RELAY_PASS_TO_DST = 0x0D01
+        private const val AWS_PEER_TYPE: Byte = 0x05
         private const val CMD_FOTA_GET_VERSION = 0x1C07
         private const val CMD_FOTA_GET_AE_INFO = 0x1C09
         private const val CMD_GET_BUILD_INFO = 0x1E08
@@ -138,6 +142,12 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             if (payload.isNotEmpty()) System.arraycopy(payload, 0, out, 6, payload.size)
             return out
         }
+
+        internal fun packBatteryKey(
+            lLvl: Int, lSt: Int, rLvl: Int, rSt: Int, cLvl: Int, cSt: Int
+        ): Long = (lLvl.toLong() shl 40) or (lSt.toLong() shl 32) or
+            (rLvl.toLong() shl 24) or (rSt.toLong() shl 16) or
+            (cLvl.toLong() shl 8) or cSt.toLong()
 
         internal fun buildBatteryPacket(
             leftLevel: Int, leftStatus: Int,
@@ -253,7 +263,8 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
-    private val txMutex = Mutex()
+    private val rpcMutex = Mutex()
+    private val renameMutex = Mutex()
     private val waiters = CopyOnWriteArrayList<PendingWaiter>()
     private val pendingSettings = ConcurrentHashMap<Int, Int>()
     private val connecting = AtomicBoolean(false)
@@ -261,18 +272,19 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
     @Volatile private var socket: BluetoothSocket? = null
     @Volatile private var isConnected = false
     @Volatile private var isVerifiedYfy = false
+    @Volatile private var callbacksFired = false
     @Volatile private var lastRawSettings: ByteArray? = null
 
-    private var inputStream: InputStream? = null
-    private var outputStream: OutputStream? = null
+    @Volatile private var inputStream: InputStream? = null
+    @Volatile private var outputStream: OutputStream? = null
     private var readerJob: Job? = null
     @Volatile private var settingsFlushJob: Job? = null
 
-    private var useNewProtocol = true
-    private var lastBatteryKey = -1L
-    private var lastAncMode = -1
-    private var lastWearRaw = -1
-    private var deviceName = "AirPods"
+    @Volatile private var useNewProtocol = true
+    @Volatile private var lastBatteryKey = -1L
+    @Volatile private var lastAncMode = -1
+    @Volatile private var lastWearRaw = -1
+    @Volatile private var deviceName = "AirPods"
 
     /** Refreshes live settings from the earbuds (e.g., on app resume). */
     fun refreshSettings() {
@@ -301,33 +313,51 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
 
     @SuppressLint("MissingPermission")
     private suspend fun connect(adapter: BluetoothAdapter, device: BluetoothDevice): Boolean {
-        close()
+        close(clearConnecting = false)
         deviceName = device.name ?: "AirPods"
         logd { "Connecting RFCOMM to ${device.address} ($deviceName)" }
         runCatching { adapter.cancelDiscovery() }
 
         val active = openRfcommSocket(device) ?: return false
-        socket = active
-        inputStream = active.inputStream
-        outputStream = active.outputStream
-        isConnected = true
-        BluetoothConnectionManager.airohaSocket = active
-        BluetoothConnectionManager.airohaConnected = true
-        BluetoothConnectionManager.replicaVendorLabel.value = "Airoha / TigerBuilder"
+        val (inStream, outStream) = try {
+            active.inputStream to active.outputStream
+        } catch (_: Exception) {
+            runCatching { active.close() }
+            return false
+        }
+        synchronized(stateLock) {
+            socket = active
+            inputStream = inStream
+            outputStream = outStream
+            isConnected = true
+            isVerifiedYfy = false
+            callbacksFired = false
+            BluetoothConnectionManager.airohaSocket = active
+            BluetoothConnectionManager.airohaConnected = true
+            BluetoothConnectionManager.replicaVendorLabel.value = "Airoha / TigerBuilder"
+        }
 
         startReader(active)
         Log.i(TAG, "RFCOMM connected to ${device.address}")
 
         val verified = performHandshake()
-        if (!verified) {
+        if (!verified && isConnected) {
             Log.w(TAG, "YFY handshake failed; using generic RACE battery fallback")
             readTwsBatteryFallback()
             emitInfo(deviceName, DEFAULT_MODEL, "Airoha (RACE)", "", "RACE", "", "", "")
             emitControl(ControlCommandIdentifiers.ALLOW_OFF_OPTION, 1)
         }
 
-        if (isConnected) callbacks.onConnected(device)
-        return isConnected
+        val shouldNotify = synchronized(stateLock) {
+            if (isConnected && socket === active) {
+                callbacksFired = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldNotify) callbacks.onConnected(device)
+        return shouldNotify
     }
 
     @SuppressLint("MissingPermission")
@@ -378,6 +408,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             if (w.matcher(frame)) {
                 waiters.remove(w)
                 w.deferred.complete(frame)
+                break
             }
         }
         if (frame.cmd == CMD_TWS_GET_BATTERY && frame.type == RACE_TYPE_INDICATION &&
@@ -588,9 +619,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
     }
 
     private fun emitBattery(lLvl: Int, lSt: Int, rLvl: Int, rSt: Int, cLvl: Int, cSt: Int) {
-        val key = (lLvl.toLong() shl 40) or (lSt.toLong() shl 32) or
-            (rLvl.toLong() shl 24) or (rSt.toLong() shl 16) or
-            (cLvl.toLong() shl 8) or cSt.toLong()
+        val key = packBatteryKey(lLvl, lSt, rLvl, rSt, cLvl, cSt)
         if (key == lastBatteryKey) return
         lastBatteryKey = key
         Log.i(TAG, "Battery: L=$lLvl%($lSt) R=$rLvl%($rSt) Case=$cLvl%($cSt)")
@@ -732,13 +761,156 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         timeoutMs = timeoutMs
     )?.payload
 
-    private suspend fun readNvkey(nvkey: Int, maxLen: Int = 256): ByteArray? {
-        val payload = byteArrayOf(
+    /**
+     * Persists a Bluetooth rename to Airoha NVKEYs (0xF203 / 0xF202 / 0x3901) on both primary
+     * and AWS partner earbuds, verifying readback after writing.
+     */
+    fun rename(name: String): Boolean {
+        if (!isConnected || !isVerifiedYfy) return false
+        val clean = name.trim()
+        val bytes = clean.toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty() || bytes.size > 32 || clean.contains('\u0000')) {
+            Log.w(TAG, "Rejecting invalid rename value (len=${bytes.size} bytes)")
+            return false
+        }
+        scope.launch {
+            renameMutex.withLock {
+                if (!isConnected || !isVerifiedYfy) return@withLock
+                val peer = getPeerDestination() ?: run {
+                    delay(200)
+                    getPeerDestination()
+                }
+                if (peer == null) {
+                    Log.w(TAG, "Rename aborted: both earbuds must be connected to sync name safely")
+                    return@withLock
+                }
+                val keys = intArrayOf(NVKEY_BT_NAME, NVKEY_LE_NAME, NVKEY_APPLE_NAME)
+                val toWrite = mutableListOf<Triple<Int, String?, String?>>()
+                for (key in keys) {
+                    val agent = readNvkey(key)
+                    val partner = readPeerNvkey(key, peer)
+                    if (agent == null || partner == null) {
+                        Log.w(TAG, "Rename aborted: incomplete read for NVKEY 0x${key.toString(16)}")
+                        return@withLock
+                    }
+                    val agentName = decodeName(agent)
+                    val partnerName = decodeName(partner)
+                    if (agent.isEmpty() && partner.isEmpty() && key != NVKEY_BT_NAME) continue
+                    toWrite.add(Triple(key, agentName, partnerName))
+                }
+                for ((key, agentName, partnerName) in toWrite) {
+                    if (agentName != clean && !writeNvkey(key, bytes)) {
+                        Log.w(TAG, "Rename failed: primary rejected NVKEY 0x${key.toString(16)}")
+                        return@withLock
+                    }
+                    if (partnerName != clean && !writePeerNvkey(key, bytes, peer)) {
+                        Log.w(TAG, "Rename failed: partner rejected NVKEY 0x${key.toString(16)}")
+                        return@withLock
+                    }
+                }
+                for ((key, _, _) in toWrite) {
+                    val a = decodeName(readNvkey(key))
+                    val p = decodeName(readPeerNvkey(key, peer))
+                    if (a != clean || p != clean) {
+                        Log.w(TAG, "Rename verify mismatch on 0x${key.toString(16)}: primary='$a' partner='$p'")
+                        return@withLock
+                    }
+                }
+                Log.i(TAG, "Firmware rename verified on both earbuds: '$clean'")
+            }
+        }
+        return true
+    }
+
+    private fun decodeName(bytes: ByteArray?): String? {
+        if (bytes == null || bytes.isEmpty()) return null
+        return String(bytes, Charsets.UTF_8).trimEnd('\u0000').trim().ifEmpty { null }
+    }
+
+    private fun buildWriteNvkeyFrame(nvkey: Int, value: ByteArray): ByteArray {
+        val payload = ByteArray(2 + value.size)
+        payload[0] = (nvkey and 0xFF).toByte()
+        payload[1] = ((nvkey ushr 8) and 0xFF).toByte()
+        System.arraycopy(value, 0, payload, 2, value.size)
+        return buildFrame(CMD_NVKEY_WRITE, payload)
+    }
+
+    private fun buildReadNvkeyFrame(nvkey: Int, maxLen: Int = 256): ByteArray = buildFrame(
+        CMD_NVKEY_READ,
+        byteArrayOf(
             (nvkey and 0xFF).toByte(), ((nvkey ushr 8) and 0xFF).toByte(),
             (maxLen and 0xFF).toByte(), ((maxLen ushr 8) and 0xFF).toByte()
         )
+    )
+
+    private fun buildRelayFrame(inner: ByteArray, peer: Pair<Byte, Byte>): ByteArray {
+        val payload = ByteArray(2 + inner.size)
+        payload[0] = peer.first
+        payload[1] = peer.second
+        System.arraycopy(inner, 0, payload, 2, inner.size)
+        return buildFrame(CMD_RELAY_PASS_TO_DST, payload)
+    }
+
+    private suspend fun getPeerDestination(timeoutMs: Long = 1200): Pair<Byte, Byte>? {
+        val p = requestSimple(CMD_RELAY_GET_AVA_DST, timeoutMs) ?: return null
+        var i = 0
+        while (i + 1 < p.size) {
+            if (p[i] == AWS_PEER_TYPE) return p[i] to p[i + 1]
+            i += 2
+        }
+        return null
+    }
+
+    private suspend fun relayRaceFrame(
+        inner: ByteArray,
+        peer: Pair<Byte, Byte>,
+        expectedInnerCmd: Int,
+        timeoutMs: Long = 2500
+    ): RaceFrame? {
         val resp = request(
-            buildFrame(CMD_NVKEY_READ, payload),
+            buildRelayFrame(inner, peer),
+            matcher = { f ->
+                if (f.cmd != CMD_RELAY_PASS_TO_DST) return@request false
+                val p = f.payload
+                if (f.type == RACE_TYPE_RESPONSE) return@request p.size == 1 && p[0] != 0.toByte()
+                f.type == RACE_TYPE_INDICATION &&
+                    p.size >= 8 &&
+                    p[0] == peer.first &&
+                    p[1] == peer.second &&
+                    p[2] == RACE_HEAD &&
+                    p[3] == RACE_TYPE_RESPONSE &&
+                    ((p[4].toInt() and 0xFF) or ((p[5].toInt() and 0xFF) shl 8)) == p.size - 6 &&
+                    ((p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8)) == expectedInnerCmd
+            },
+            timeoutMs = timeoutMs
+        ) ?: return null
+        return if (resp.type == RACE_TYPE_INDICATION) resp else null
+    }
+
+    private suspend fun writeNvkey(nvkey: Int, value: ByteArray, timeoutMs: Long = 1800): Boolean {
+        val resp = request(
+            buildWriteNvkeyFrame(nvkey, value),
+            matcher = { it.cmd == CMD_NVKEY_WRITE && it.type == RACE_TYPE_RESPONSE },
+            timeoutMs = timeoutMs
+        ) ?: return false
+        return resp.payload.isNotEmpty() && resp.payload[0] == 0.toByte()
+    }
+
+    private suspend fun readPeerNvkey(nvkey: Int, peer: Pair<Byte, Byte>, timeoutMs: Long = 2500): ByteArray? {
+        val reply = relayRaceFrame(buildReadNvkeyFrame(nvkey), peer, CMD_NVKEY_READ, timeoutMs) ?: return null
+        if (reply.payload.size < 10) return null
+        val len = (reply.payload[8].toInt() and 0xFF) or ((reply.payload[9].toInt() and 0xFF) shl 8)
+        return if (reply.payload.size >= 10 + len) reply.payload.copyOfRange(10, 10 + len) else null
+    }
+
+    private suspend fun writePeerNvkey(nvkey: Int, value: ByteArray, peer: Pair<Byte, Byte>, timeoutMs: Long = 2500): Boolean {
+        val reply = relayRaceFrame(buildWriteNvkeyFrame(nvkey, value), peer, CMD_NVKEY_WRITE, timeoutMs) ?: return false
+        return reply.payload.size >= 9 && reply.payload[8] == 0.toByte()
+    }
+
+    private suspend fun readNvkey(nvkey: Int, maxLen: Int = 256): ByteArray? {
+        val resp = request(
+            buildReadNvkeyFrame(nvkey, maxLen),
             matcher = { it.cmd == CMD_NVKEY_READ && it.type == RACE_TYPE_RESPONSE },
             timeoutMs = 1200
         ) ?: return null
@@ -747,31 +919,32 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         return if (resp.payload.size >= 2 + len) resp.payload.copyOfRange(2, 2 + len) else null
     }
 
+    /**
+     * Strictly serializes RACE request/response RPCs over RFCOMM (Airoha drops concurrent frames).
+     */
     private suspend fun request(
         frame: ByteArray,
         matcher: (RaceFrame) -> Boolean,
         timeoutMs: Long = 2000
-    ): RaceFrame? {
+    ): RaceFrame? = rpcMutex.withLock {
         val deferred = CompletableDeferred<RaceFrame>()
         val waiter = PendingWaiter(matcher, deferred)
         waiters.add(waiter)
-        val sent = txMutex.withLock {
-            try {
-                val out = outputStream ?: return@withLock false
-                logd { "TX: ${frame.toHexString()}" }
-                out.write(frame)
-                out.flush()
-                true
-            } catch (e: Exception) {
-                logd { "TX failed: ${e.message}" }
-                false
-            }
+        val sent = try {
+            val out = outputStream ?: return@withLock null
+            logd { "TX: ${frame.toHexString()}" }
+            out.write(frame)
+            out.flush()
+            true
+        } catch (e: Exception) {
+            logd { "TX failed: ${e.message}" }
+            false
         }
         if (!sent) {
             waiters.remove(waiter)
-            return null
+            return@withLock null
         }
-        return try {
+        try {
             withTimeoutOrNull(timeoutMs) { deferred.await() }
         } finally {
             waiters.remove(waiter)
@@ -789,11 +962,14 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         return sb.toString().trim().ifEmpty { null }
     }
 
-    private fun cleanupState(expectedSocket: BluetoothSocket? = null): Boolean {
+    private fun cleanupState(expectedSocket: BluetoothSocket? = null, clearConnecting: Boolean = true): Boolean {
         synchronized(stateLock) {
-            if (expectedSocket != null && socket !== expectedSocket) return false
+            val cur = socket
+            if (expectedSocket != null && cur !== expectedSocket) return false
+            val shouldNotify = callbacksFired
             isConnected = false
             isVerifiedYfy = false
+            callbacksFired = false
             lastBatteryKey = -1L
             lastAncMode = -1
             lastWearRaw = -1
@@ -802,22 +978,24 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             settingsFlushJob = null
             waiters.forEach { it.deferred.cancel() }
             waiters.clear()
-            BluetoothConnectionManager.airohaConnected = false
-            BluetoothConnectionManager.airohaSocket = null
-            BluetoothConnectionManager.replicaVendorLabel.value = null
-            BluetoothConnectionManager.isConnecting.value = false
+            if (cur != null && BluetoothConnectionManager.airohaSocket === cur) {
+                BluetoothConnectionManager.airohaConnected = false
+                BluetoothConnectionManager.airohaSocket = null
+                BluetoothConnectionManager.replicaVendorLabel.value = null
+            }
+            if (clearConnecting) BluetoothConnectionManager.isConnecting.value = false
             socket = null
             inputStream = null
             outputStream = null
-            return true
+            return shouldNotify
         }
     }
 
-    fun close() {
+    fun close(clearConnecting: Boolean = true) {
         readerJob?.cancel()
         readerJob = null
         runCatching { socket?.close() }
-        cleanupState()
+        cleanupState(clearConnecting = clearConnecting)
     }
 
     fun destroy() {
