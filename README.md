@@ -1,3 +1,8 @@
+> [!NOTE]
+> **LibrePods Universal** is an **unofficial GPL-3.0 fork** of [`librepods-org/librepods`](https://github.com/librepods-org/librepods) (by Kavish Devar and LibrePods contributors). It is not affiliated with, endorsed by, or maintained by the upstream LibrePods project. For the official upstream app, please visit [`librepods-org/librepods`](https://github.com/librepods-org/librepods).
+>
+> Copyright (C) 2025 LibrePods contributors; fork modifications (C) 2026 ghuyphan. Distributed under the GNU General Public License v3.0 (see [LICENSE](./LICENSE)).
+
 > [!WARNING]
 > librepods.org is not an official website of the LibrePods project. It inaccurately claims to be the official website of the project by claiming copyrights and using the LibrePods logo in the footer. And at the same time, they say that the project is not affiliated with the LibrePods project or its developers.
 > 
@@ -10,20 +15,14 @@
 </picture>
 
 <div align="center" style="margin: 20px 0px;">
-<a href="https://github.com/kavishdevar/librepods/releases/latest">
-  <img src="https://img.shields.io/github/downloads/kavishdevar/librepods/total?label=GitHub%20Downloads" />
+<a href="https://github.com/ghuyphan/LibrePods-Universal/releases/latest">
+  <img src="https://img.shields.io/github/v/release/ghuyphan/LibrePods-Universal?label=Fork%20Release" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml">
-  <img src="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml/badge.svg" />
+<a href="https://github.com/ghuyphan/LibrePods-Universal/issues">
+  <img src="https://img.shields.io/github/issues/ghuyphan/LibrePods-Universal" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux-rust.yml">
-  <img src="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux-rust.yml/badge.svg" />
-</a>
-<a href="https://github.com/kavishdevar/librepods/issues">
-  <img src="https://img.shields.io/github/issues/kavishdevar/librepods" />  
-</a>
-<a href="https://discord.gg/HhG4ycVum4">
-  <img src="https://img.shields.io/discord/1441416992027574375?logoColor=white&color=5865F2&label=Discord" />
+<a href="https://github.com/librepods-org/librepods">
+  <img src="https://img.shields.io/badge/Upstream-librepods--org%2Flibrepods-blue" />
 </a>
 </div>
 
