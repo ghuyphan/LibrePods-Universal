@@ -139,7 +139,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             return out
         }
 
-        private fun buildBatteryPacket(
+        internal fun buildBatteryPacket(
             leftLevel: Int, leftStatus: Int,
             rightLevel: Int, rightStatus: Int,
             caseLevel: Int, caseStatus: Int
@@ -150,7 +150,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             BatteryComponent.CASE.toByte(), 0x01, caseLevel.coerceIn(0, 100).toByte(), caseStatus.toByte(), 0x01
         )
 
-        private fun buildControlPacket(identifier: Byte, value: ByteArray): ByteArray {
+        internal fun buildControlPacket(identifier: Byte, value: ByteArray): ByteArray {
             val out = ByteArray(11)
             System.arraycopy(AACP_HEADER, 0, out, 0, 4)
             out[4] = Opcodes.CONTROL_COMMAND
@@ -159,7 +159,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             return out
         }
 
-        private fun buildEarDetectionPacket(left: Byte, right: Byte): ByteArray = byteArrayOf(
+        internal fun buildEarDetectionPacket(left: Byte, right: Byte): ByteArray = byteArrayOf(
             0x04, 0x00, 0x04, 0x00, Opcodes.EAR_DETECTION, 0x00, left, right
         )
 

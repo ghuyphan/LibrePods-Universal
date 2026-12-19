@@ -88,6 +88,7 @@ import me.kavishdevar.librepods.bluetooth.AACPManager.Companion.StemPressType
 import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.bluetooth.ATTManagerv2
 import me.kavishdevar.librepods.bluetooth.AirohaRaceManager
+import me.kavishdevar.librepods.bluetooth.HrSppManager
 import me.kavishdevar.librepods.bluetooth.BLEManager
 import me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager
 import me.kavishdevar.librepods.bluetooth.createBluetoothSocket
@@ -382,53 +383,23 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
         aacpManager = AACPManager()
         initializeAACPManagerCallback()
-        airohaRaceManager = AirohaRaceManager(object : AirohaRaceManager.Callbacks {
-            override fun onAacpPacket(packet: ByteArray) {
-                aacpManager.receivePacket(packet)
+        airohaRaceManager = AirohaRaceManager(createReplicaCallbacks("airoha_macs"))
+        hrSppManager = HrSppManager(
+            callbacks = createReplicaCallbacks("hr_macs"),
+            onProbeFailed = { failedDevice, reason ->
+                if (isCachedHrMac(failedDevice.address)) {
+                    sharedPreferences.edit {
+                        val set = sharedPreferences.getStringSet("hr_macs", emptySet())?.toMutableSet() ?: mutableSetOf()
+                        set.remove(failedDevice.address)
+                        putStringSet("hr_macs", set)
+                    }
+                }
+                showSocketConnectionFailureNotification("Couldn't connect to socket: $reason")
             }
-
-            override fun onDeviceInfo(info: AACPManager.Companion.AirPodsInformation) {
-                aacpManager.injectDeviceInformation(info)
-            }
-
-            @SuppressLint("MissingPermission")
-            override fun onConnected(device: BluetoothDevice) {
-                this@AirPodsService.device = device
-                cacheAirohaMac(device.address)
-                val model = resolveAirPodsModel(config.airpodsModelNumber, isAiroha = true)
-                    ?: me.kavishdevar.librepods.data.AirPods4ANC()
-                airpodsInstance = AirPodsInstance(
-                    name = config.airpodsName.ifEmpty { device.name ?: "AirPods" },
-                    model = model,
-                    actualModelNumber = config.airpodsModelNumber.ifEmpty { "A3056" },
-                    serialNumber = config.airpodsSerialNumber,
-                    leftSerialNumber = config.airpodsLeftSerialNumber,
-                    rightSerialNumber = config.airpodsRightSerialNumber,
-                    version1 = config.airpodsVersion1,
-                    version2 = config.airpodsVersion2,
-                    version3 = config.airpodsVersion3,
-                )
-                updateNotificationContent(true, device.name ?: config.deviceName, batteryNotification.getBattery())
-                sharedPreferences.edit { putBoolean("connection_successful", true) }
-                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED).apply {
-                    putExtra("device", device)
-                    setPackage(packageName)
-                })
-                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_INFORMATION_UPDATED).apply {
-                    setPackage(packageName)
-                })
-            }
-
-            override fun onDisconnected() {
-                updateNotificationContent(false)
-                aacpManager.disconnected()
-                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
-                    setPackage(packageName)
-                })
-            }
-        })
+        )
         aacpManager.airohaCommandHandler = { id, value ->
-            airohaRaceManager?.handleOutgoingControlCommand(id, value) ?: false
+            (airohaRaceManager?.handleOutgoingControlCommand(id, value) == true) ||
+                (hrSppManager?.handleOutgoingControlCommand(id, value) == true)
         }
 
         attManager = ATTManagerv2()
@@ -746,6 +717,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     popupShown = false
                     updateNotificationContent(false)
                     airohaRaceManager?.close()
+                    hrSppManager?.close()
                     aacpManager.disconnected()
                     BluetoothConnectionManager.aacpSocket = null
                     BluetoothConnectionManager.attSocket = null
@@ -2797,9 +2769,57 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     private var airohaRaceManager: AirohaRaceManager? = null
+    private var hrSppManager: HrSppManager? = null
+
+    private fun createReplicaCallbacks(cacheKey: String) = object : AirohaRaceManager.Callbacks {
+        override fun onAacpPacket(packet: ByteArray) {
+            aacpManager.receivePacket(packet)
+        }
+
+        override fun onDeviceInfo(info: AACPManager.Companion.AirPodsInformation) {
+            aacpManager.injectDeviceInformation(info)
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onConnected(device: BluetoothDevice) {
+            this@AirPodsService.device = device
+            cacheReplicaMac(cacheKey, device.address)
+            val model = resolveAirPodsModel(config.airpodsModelNumber, isAiroha = true)
+                ?: me.kavishdevar.librepods.data.AirPods4ANC()
+            airpodsInstance = AirPodsInstance(
+                name = config.airpodsName.ifEmpty { device.name ?: "AirPods" },
+                model = model,
+                actualModelNumber = config.airpodsModelNumber.ifEmpty { "A3056" },
+                serialNumber = config.airpodsSerialNumber,
+                leftSerialNumber = config.airpodsLeftSerialNumber,
+                rightSerialNumber = config.airpodsRightSerialNumber,
+                version1 = config.airpodsVersion1,
+                version2 = config.airpodsVersion2,
+                version3 = config.airpodsVersion3,
+            )
+            updateNotificationContent(true, device.name ?: config.deviceName, batteryNotification.getBattery())
+            sharedPreferences.edit { putBoolean("connection_successful", true) }
+            sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED).apply {
+                putExtra("device", device)
+                setPackage(packageName)
+            })
+            sendBroadcast(Intent(AirPodsNotifications.AIRPODS_INFORMATION_UPDATED).apply {
+                setPackage(packageName)
+            })
+        }
+
+        override fun onDisconnected() {
+            updateNotificationContent(false)
+            aacpManager.disconnected()
+            sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
+                setPackage(packageName)
+            })
+        }
+    }
 
     fun refreshAirohaSettings() {
         airohaRaceManager?.refreshSettings()
+        hrSppManager?.refreshSettings()
     }
 
     private fun resolveAirPodsModel(
@@ -2810,20 +2830,31 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             ?: if (isAiroha) me.kavishdevar.librepods.data.AirPods4ANC() else null
     }
 
-    private fun cacheAirohaMac(address: String) {
-        val current = sharedPreferences.getStringSet("airoha_macs", emptySet())?.toMutableSet() ?: mutableSetOf()
+    private fun cacheReplicaMac(key: String, address: String) {
+        val current = sharedPreferences.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
         if (current.add(address)) {
-            sharedPreferences.edit { putStringSet("airoha_macs", current) }
+            sharedPreferences.edit { putStringSet(key, current) }
         }
     }
 
     private fun isCachedAirohaMac(address: String): Boolean =
         sharedPreferences.getStringSet("airoha_macs", emptySet())?.contains(address) == true
 
+    private fun isCachedHrMac(address: String): Boolean =
+        sharedPreferences.getStringSet("hr_macs", emptySet())?.contains(address) == true
+
     private fun connectAirohaRaceFallback(adapter: BluetoothAdapter, device: BluetoothDevice): Boolean {
         if (!AirohaRaceManager.hasAirohaUuid(device)) return false
         val mgr = airohaRaceManager ?: return false
         Log.i(TAG, "Starting async Airoha RACE connection for ${device.address}")
+        mgr.connectAsync(adapter, device)
+        return true
+    }
+
+    private fun connectHrFallback(adapter: BluetoothAdapter, device: BluetoothDevice): Boolean {
+        if (!HrSppManager.canProbeHr(device)) return false
+        val mgr = hrSppManager ?: return false
+        Log.i(TAG, "Starting gated HR (BullSuper) AT-over-SPP probe for ${device.address}")
         mgr.connectAsync(adapter, device)
         return true
     }
@@ -2836,6 +2867,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         if (isCachedAirohaMac(device.address) && connectAirohaRaceFallback(adapter, device)) {
             return
         }
+        if (isCachedHrMac(device.address) && connectHrFallback(adapter, device)) {
+            return
+        }
         Log.d(TAG, "<LogCollector:Start> Connecting to socket")
         val uuid: ParcelUuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 //        if (!isConnectedLocally) {
@@ -2844,6 +2878,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create BluetoothSocket: ${e.message}")
             if (connectAirohaRaceFallback(adapter, device)) return
+            if (connectHrFallback(adapter, device)) return
             showSocketConnectionFailureNotification("Failed to create Bluetooth socket: ${e.localizedMessage}")
             return
         }
@@ -2914,7 +2949,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         Log.d(
                             TAG, "<LogCollector:Complete:Failed> Socket not connected, ${e.message}"
                         )
-                        if (!AirohaRaceManager.hasAirohaUuid(device)) {
+                        if (!AirohaRaceManager.hasAirohaUuid(device) && !HrSppManager.canProbeHr(device)) {
                             if (manual) {
                                 sendToast(
                                     "Couldn't connect to socket: ${e.localizedMessage}"
@@ -2930,6 +2965,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }
             if (!socket.isConnected) {
                 if (connectAirohaRaceFallback(adapter, device)) return
+                if (connectHrFallback(adapter, device)) return
                 Log.d(TAG, "<LogCollector:Complete:Failed> socket not connected")
                 if (manual) {
                     sendToast(
@@ -3311,6 +3347,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
         airohaRaceManager?.destroy()
+        hrSppManager?.destroy()
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 

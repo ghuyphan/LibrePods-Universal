@@ -33,11 +33,12 @@ This is an unofficial **GPL-3.0** fork of [`librepods-org/librepods`](https://gi
 - **Airoha / TigerBuilder (FlyCC) replicas** advertising SPP UUID `00000000-0000-0000-0099-aabbccddeeff` — auto-fallback when L2CAP `0x1001` is rejected, with MAC caching (`airoha_macs`) for faster reconnects:
   - `AB1561M` / `AB1562x` / `AB1562AE` / `AB1562E` / `AB1563E` / `AB1571AM` (e.g., `S505`, `S605`, `S62`, `S705`, `S865`, `H20`, `H25`)
   - *Tested live on hardware: `AB1563E` (`S62_cc pro`, fw `31.6.62.17`, model `A3059`).*
-- **Replica ecosystem check (other chips):**
-  - **HR / BullSuper (`AT+` over SPP `0x1101`)** — straightforward ASCII protocol (battery `AT+CC`, ANC `AT+CE`, ear detection `AT+CD`, CA `AT+VAD`, head gestures `AT+HEAD`); planned next.
+- **HR / BullSuper (`HrSppManager.kt`, AT-over-SPP `0x1101`)** — gated behind Apple's AACP UUID (`74ec2172-...`) + rejected L2CAP `0x1001` + `AT+CB` handshake verification (`CB=` / `VER=`), with MAC caching (`hr_macs`). Supports battery (`AT+CC`), ANC (`AT+CE`), cycle mask (`AT+CI`), ear detection (`AT+CD`), and Conversation Awareness (`AT+VAD`).
+  - *Implemented from the BullSuper / `airreps-studio` spec — not yet tested on physical HR hardware.*
+- **Other chips checked:**
   - **Huilian / StarFun (`0xC0` over SPP `0x1101`, e.g. `247`/`277`/`377`/`377H3`)** — requires 16-bit LFSR handshake (`poly 0xD103`) + CRC-8/MAXIM & CRC-16/CCITT; not implemented yet.
   - **Bluetrum (`BT892x`/`BT893x` over SPP `0x1101`)** — mostly RAM-only EQ/ANC without battery, gesture, or popup telemetry; not implemented yet.
-  - *Because these three share generic SPP UUID `0x1101` with non-earbud devices, future auto-fallback will only probe them if the device also advertises Apple's AACP UUID (`74ec2172-...`) and rejects L2CAP `0x1001`.*
+  - *Because HR, Huilian, and Bluetrum share generic SPP UUID `0x1101` with non-earbud devices, auto-fallback only probes them when the device also advertises Apple's AACP UUID (`74ec2172-...`) and rejects L2CAP `0x1001`.*
 
 ### What’s Added in This Fork
 - **Auto-mapped YFY RACE backend (`AirohaRaceManager.kt`):**
