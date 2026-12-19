@@ -31,6 +31,37 @@
 
 LibrePods allows you to use AirPods features that are exclusive to Apple devices. It implements the proprietary protocol used to exchange data between AirPods and Apple devices, enabling features like changing noise control modes, fast ear detection, accurate battery status, head gestures, conversational awareness, and more on non-Apple platforms.
 
+## About This Fork (LibrePods Universal / LibrePods+)
+
+This is an unofficial **GPL-3.0** fork of [`librepods-org/librepods`](https://github.com/librepods-org/librepods) that adds **rootless Airoha RACE / YFY (TigerBuilder / FlyCC) RFCOMM support** while keeping the genuine Apple AirPods L2CAP (`PSM 0x1001`) path untouched.
+
+### Supported Devices (Android)
+- **Genuine Apple AirPods** — full upstream L2CAP/AACP support (unchanged).
+- **Airoha / TigerBuilder (FlyCC) replicas** advertising SPP UUID `00000000-0000-0000-0099-aabbccddeeff` — auto-fallback when L2CAP `0x1001` is rejected, with MAC caching (`airoha_macs`) for faster reconnects:
+  - `AB1561M` / `AB1562x` / `AB1562AE` / `AB1562E` / `AB1563E` / `AB1571AM` (e.g., `S505`, `S605`, `S62`, `S705`, `S865`, `H20`, `H25`)
+  - *Tested live on hardware: `AB1563E` (`S62_cc pro`, fw `31.6.62.17`, model `A3059`).*
+  - *Not supported: Huilian (StarFun), HR (BullSuper), Bluetrum, Jieli.*
+
+### What’s Added in This Fork
+- **Auto-mapped YFY RACE backend (`AirohaRaceManager.kt`):**
+  - Zero-boxing primitive `ByteArray` frame parser, coalesced writes, deduplicated callbacks, `BuildConfig.DEBUG`-gated hex logging, and lifecycle-safe cleanup.
+  - Supports both new (`0x0F`) and legacy (`0x0B`) YFY write protocols; guards every write against missing/`0xFF` bytes.
+  - **Battery & charging:** L / R / Case via `0x2100/0x09` and `0x2100/0x0D` (`0x00`, `0x01`, `0x05`, `0x06`) with `TWS_GET_BATTERY` (`0x0CD6`) fallback.
+  - **Listening Modes:** Off / Noise Cancellation / Transparency / Adaptive (`0x0D` ↔ setting `9`), synced bidirectionally and refreshed on `ON_RESUME`.
+  - **Ear Detection:** toggle (setting `1`) + live wear state (`0D 03`).
+  - **Settings mappings (auto-applied when supported by firmware):** Press Speed / Hold Duration (setting `19`), Call Control / End Call (setting `26`), Case Chime (setting `23`), Digital Crown direction (setting `24`, `H20`/`H25`), Adaptive ANC (setting `28`), Conversation Awareness (setting `33`), and EMP multipoint (setting `36`).
+  - **Device & firmware info:** Name (`0xF203` → `0xF202` → `0x3901`), Model (`0xFB02`), Serials (`0xFB01`/`0xFB17`/`0xFB18`), FW (`0xFC06` → `0x1C07`), AE info (`0x1C09`), SDK build (`0x1E08`), and auto-detected chip label (`AB15xx/RACE`).
+- **UI / Notification Polish (preserving stock LibrePods UI):**
+  - Quiet ongoing notification (`IMPORTANCE_LOW`) with **`Off` / `ANC` / `Trans`** quick actions and a padded 3D AirPods icon.
+  - Separate L / R battery percentages whenever they differ (`leftLevel != rightLevel`).
+  - Dimmed saved AirPods artwork + `"Connecting…"` spinner on reconnect/cold start.
+- **Fixes & Optimization:**
+  - Preserved `AACPManager.controlCommandListeners` across disconnects and fixed duplicate `controlCommandStatusList` entries.
+  - Guarded `AirPodsViewModel.onCleared()` against uninitialized `lateinit` access.
+  - `fossRelease` builds shrink to ~13 MB (`arm64-v8a`, R8 minified, resource-shrunk, ART baseline profile).
+
+> **Note:** Features requiring Apple ATT + root VendorID (`0x004C`) spoofing (Hearing Aid, Loud Sound Reduction, Transparency tuning) remain Apple-only. Non-YFY extras like Game Mode, Wind Noise, and EQ presets are not yet exposed in the UI.
+
 # Feature availability
 
 | Feature                                                     | Linux | Android |

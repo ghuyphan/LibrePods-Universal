@@ -268,11 +268,17 @@ class AirPodsViewModel(
     }
 
     override fun onCleared() {
-        listeners.forEach { (id, listener) ->
-            controlRepo.remove(id, listener)
+        if (::controlRepo.isInitialized) {
+            listeners.forEach { (id, listener) ->
+                controlRepo.remove(id, listener)
+            }
         }
-        service.aacpManager.customEqCallback = null
-        appContext.unregisterReceiver(broadcastReceiver)
+        if (::service.isInitialized) {
+            service.aacpManager.customEqCallback = null
+        }
+        if (::appContext.isInitialized && ::broadcastReceiver.isInitialized) {
+            runCatching { appContext.unregisterReceiver(broadcastReceiver) }
+        }
     }
 
     private fun loadName() {
@@ -463,7 +469,7 @@ class AirPodsViewModel(
         service.let { service ->
             _uiState.update {
                 it.copy(
-                    isLocallyConnected = BluetoothConnectionManager.aacpSocket?.isConnected == true,
+                    isLocallyConnected = BluetoothConnectionManager.isConnected,
                     battery = service.getBattery(),
                     ancMode = controlRepo.getValue(ControlCommandIdentifiers.LISTENING_MODE)?.get(0)?.toInt() ?: 1,
                     controlStates = controlRepo.getMap()

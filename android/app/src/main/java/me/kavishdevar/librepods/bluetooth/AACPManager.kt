@@ -207,6 +207,12 @@ class AACPManager {
 
     var customEqCallback: ((CustomEq) -> Unit)? = null
 
+    var airohaCommandHandler: ((identifier: Byte, value: ByteArray) -> Boolean)? = null
+
+    fun injectDeviceInformation(info: AirPodsInformation) {
+        callback?.onDeviceInformationReceived(info)
+    }
+
     fun getControlCommandStatus(identifier: ControlCommandIdentifiers): ControlCommandStatus? {
         return controlCommandStatusList.find { it.identifier == identifier }
     }
@@ -215,7 +221,7 @@ class AACPManager {
         identifier: ControlCommandIdentifiers, value: ByteArray
     ) {
         val existingStatus = getControlCommandStatus(identifier)
-        if (existingStatus?.value.contentEquals(value)) {
+        if (existingStatus != null) {
             controlCommandStatusList.remove(existingStatus)
         }
         controlCommandListeners[identifier]?.forEach { listener ->
@@ -1157,6 +1163,13 @@ class AACPManager {
                     ControlCommandIdentifiers.fromByte(controlCommand.identifier) ?: return false,
                     controlCommand.value
                 )
+                if (BluetoothConnectionManager.airohaConnected) {
+                    return airohaCommandHandler?.invoke(controlCommand.identifier, controlCommand.value) ?: false
+                }
+            }
+
+            if (BluetoothConnectionManager.airohaConnected) {
+                return true
             }
 
             val socket = BluetoothConnectionManager.aacpSocket ?: return false
@@ -1272,7 +1285,6 @@ class AACPManager {
     fun disconnected() {
         Log.d(TAG, "Disconnected, clearing state")
         controlCommandStatusList.clear()
-        controlCommandListeners.clear()
         owns = false
         oldConnectedDevices = listOf()
         connectedDevices = listOf()

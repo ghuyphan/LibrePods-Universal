@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -254,9 +255,17 @@ fun AirPodsSettingsScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                me.kavishdevar.librepods.services.ServiceManager.getService()?.refreshAirohaSettings()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         sharedPreferences.registerOnSharedPreferenceChangeListener(nameChangeListener)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             sharedPreferences.unregisterOnSharedPreferenceChangeListener(nameChangeListener)
         }
     }
@@ -891,20 +900,48 @@ fun AirPodsSettingsScreen(
                                                 activateDemoMode()
                                             }
                                         })
-                                }) {
-                            Text(
-                                text = stringResource(R.string.airpods_not_connected),
-                                style = MaterialTheme.typography.displaySmall,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(24.dp))
-                            Text(
-                                text = stringResource(R.string.airpods_not_connected_description),
-                                style = MaterialTheme.typography.bodyLarge,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                                },
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            val connecting by me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager.isConnecting.collectAsState()
+                            if (state.connectionSuccessful) {
+                                androidx.compose.foundation.Image(
+                                    bitmap = androidx.compose.ui.graphics.ImageBitmap.imageResource(
+                                        state.instance?.model?.budsRes ?: R.drawable.airpods_4_anc_buds
+                                    ),
+                                    contentDescription = stringResource(R.string.buds),
+                                    alpha = if (connecting || reconnecting) 0.9f else 0.45f,
+                                    modifier = Modifier.size(140.dp)
+                                )
+                                Spacer(Modifier.height(16.dp))
+                            }
+                            if (connecting || reconnecting) {
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 3.dp
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                Text(
+                                    text = "Connecting…",
+                                    style = MaterialTheme.typography.displaySmall,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.airpods_not_connected),
+                                    style = MaterialTheme.typography.displaySmall,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                Text(
+                                    text = stringResource(R.string.airpods_not_connected_description),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
 
                         if (state.connectionSuccessful) {

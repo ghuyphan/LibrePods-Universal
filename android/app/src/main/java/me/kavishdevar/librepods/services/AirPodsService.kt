@@ -87,6 +87,7 @@ import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.bluetooth.AACPManager.Companion.StemPressType
 import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.bluetooth.ATTManagerv2
+import me.kavishdevar.librepods.bluetooth.AirohaRaceManager
 import me.kavishdevar.librepods.bluetooth.BLEManager
 import me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager
 import me.kavishdevar.librepods.bluetooth.createBluetoothSocket
@@ -246,7 +247,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         override fun onDeviceStatusChanged(
             device: BLEManager.AirPodsStatus, previousStatus: BLEManager.AirPodsStatus?
         ) {
-            if (device.connectionState == "Disconnected" && BluetoothConnectionManager.aacpSocket?.isConnected != true) { // should never happen unless android messes up and sends us a stale broadcast
+            if (device.connectionState == "Disconnected" && !BluetoothConnectionManager.isConnected) { // should never happen unless android messes up and sends us a stale broadcast
                 Log.d(TAG, "Seems no device has taken over, we will.")
                 val bluetoothManager = getSystemService(BluetoothManager::class.java)
                 val bluetoothAdapter = bluetoothManager.adapter
@@ -381,6 +382,54 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
         aacpManager = AACPManager()
         initializeAACPManagerCallback()
+        airohaRaceManager = AirohaRaceManager(object : AirohaRaceManager.Callbacks {
+            override fun onAacpPacket(packet: ByteArray) {
+                aacpManager.receivePacket(packet)
+            }
+
+            override fun onDeviceInfo(info: AACPManager.Companion.AirPodsInformation) {
+                aacpManager.injectDeviceInformation(info)
+            }
+
+            @SuppressLint("MissingPermission")
+            override fun onConnected(device: BluetoothDevice) {
+                this@AirPodsService.device = device
+                cacheAirohaMac(device.address)
+                val model = resolveAirPodsModel(config.airpodsModelNumber, isAiroha = true)
+                    ?: me.kavishdevar.librepods.data.AirPods4ANC()
+                airpodsInstance = AirPodsInstance(
+                    name = config.airpodsName.ifEmpty { device.name ?: "AirPods" },
+                    model = model,
+                    actualModelNumber = config.airpodsModelNumber.ifEmpty { "A3056" },
+                    serialNumber = config.airpodsSerialNumber,
+                    leftSerialNumber = config.airpodsLeftSerialNumber,
+                    rightSerialNumber = config.airpodsRightSerialNumber,
+                    version1 = config.airpodsVersion1,
+                    version2 = config.airpodsVersion2,
+                    version3 = config.airpodsVersion3,
+                )
+                updateNotificationContent(true, device.name ?: config.deviceName, batteryNotification.getBattery())
+                sharedPreferences.edit { putBoolean("connection_successful", true) }
+                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED).apply {
+                    putExtra("device", device)
+                    setPackage(packageName)
+                })
+                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_INFORMATION_UPDATED).apply {
+                    setPackage(packageName)
+                })
+            }
+
+            override fun onDisconnected() {
+                updateNotificationContent(false)
+                aacpManager.disconnected()
+                sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
+                    setPackage(packageName)
+                })
+            }
+        })
+        aacpManager.airohaCommandHandler = { id, value ->
+            airohaRaceManager?.handleOutgoingControlCommand(id, value) ?: false
+        }
 
         attManager = ATTManagerv2()
 
@@ -696,6 +745,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 //                    isConnectedLocally = false
                     popupShown = false
                     updateNotificationContent(false)
+                    airohaRaceManager?.close()
                     aacpManager.disconnected()
                     BluetoothConnectionManager.aacpSocket = null
                     BluetoothConnectionManager.attSocket = null
@@ -756,7 +806,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         bluetoothAdapter.bondedDevices.forEach { device ->
             device.fetchUuidsWithSdp()
             if (device.uuids != null) {
-                if (device.uuids.contains(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a"))) {
+                if (device.uuids.contains(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")) ||
+                    device.uuids.contains(AirohaRaceManager.AIROHA_PARCEL_UUID)
+                ) {
                     bluetoothAdapter.getProfileProxy(
                         this, object : BluetoothProfile.ServiceListener {
                             @SuppressLint("NewApi")
@@ -931,6 +983,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         ?.get(0) ?: 0x00.toByte()))
                     sendANCBroadcast()
                     updateNoiseControlWidget()
+                    updateNotificationContent(true, device?.name ?: config.deviceName, batteryNotification.getBattery())
                 }
             }
 
@@ -1050,7 +1103,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 config.airpodsHardwareRevision = deviceInformation.hardwareRevision
                 config.airpodsUpdaterIdentifier = deviceInformation.updaterIdentifier
 
-                val model = AirPodsModels.getModelByModelNumber(config.airpodsModelNumber)
+                val model = resolveAirPodsModel(
+                    config.airpodsModelNumber,
+                    isAiroha = BluetoothConnectionManager.airohaConnected
+                )
                 if (model != null) {
                     airpodsInstance = AirPodsInstance(
                         name = config.airpodsName,
@@ -2035,6 +2091,71 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
+    private var cachedLargeIconResId: Int = 0
+    private var cachedLargeIconBitmap: android.graphics.Bitmap? = null
+    private var cachedSmallIconResId: Int = 0
+    private var cachedSmallIcon: android.graphics.drawable.Icon? = null
+
+    private fun getPaddedLargeIcon(resId: Int): android.graphics.Bitmap? {
+        if (resId == cachedLargeIconResId && cachedLargeIconBitmap != null) return cachedLargeIconBitmap
+        return try {
+            val src = android.graphics.BitmapFactory.decodeResource(resources, resId) ?: return null
+            val size = 192
+            val out = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            val maxDim = size * 0.80f
+            val scale = minOf(maxDim / src.width, maxDim / src.height)
+            val dw = src.width * scale
+            val dh = src.height * scale
+            val left = (size - dw) / 2f
+            val top = (size - dh) / 2f
+            val paint = android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+            )
+            canvas.drawBitmap(src, null, android.graphics.RectF(left, top, left + dw, top + dh), paint)
+            src.recycle()
+            cachedLargeIconResId = resId
+            cachedLargeIconBitmap = out
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Generates a square, well-padded monochrome silhouette matching the actual AirPods model. */
+    private fun getPaddedSmallIcon(resId: Int): android.graphics.drawable.Icon? {
+        if (resId == cachedSmallIconResId && cachedSmallIcon != null) return cachedSmallIcon
+        return try {
+            val src = android.graphics.BitmapFactory.decodeResource(resources, resId) ?: return null
+            val size = 96
+            val out = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            val maxDim = size * 0.68f
+            val scale = minOf(maxDim / src.width, maxDim / src.height)
+            val dw = src.width * scale
+            val dh = src.height * scale
+            val left = (size - dw) / 2f
+            val top = (size - dh) / 2f
+            val paint = android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+            ).apply {
+                colorFilter = android.graphics.PorterDuffColorFilter(
+                    android.graphics.Color.WHITE,
+                    android.graphics.PorterDuff.Mode.SRC_IN
+                )
+            }
+            canvas.drawBitmap(src, null, android.graphics.RectF(left, top, left + dw, top + dh), paint)
+            src.recycle()
+            val icon = android.graphics.drawable.Icon.createWithBitmap(out)
+            cachedSmallIconResId = resId
+            cachedSmallIcon = icon
+            icon
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
     fun updateNotificationContent(
         connected: Boolean, airpodsName: String? = null, batteryList: List<Battery>? = null
     ) {
@@ -2048,49 +2169,81 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        if (BluetoothConnectionManager.aacpSocket == null) {
+        if (BluetoothConnectionManager.aacpSocket == null && !BluetoothConnectionManager.airohaConnected) {
             return
         }
-        if (BluetoothConnectionManager.aacpSocket?.isConnected == true) {
+        if (BluetoothConnectionManager.isConnected) {
+            val leftBat = batteryList?.find { it.component == BatteryComponent.LEFT }
+                ?.takeIf { it.status != BatteryStatus.DISCONNECTED }
+            val rightBat = batteryList?.find { it.component == BatteryComponent.RIGHT }
+                ?.takeIf { it.status != BatteryStatus.DISCONNECTED }
+            val caseBat = batteryList?.find { it.component == BatteryComponent.CASE }
+                ?.takeIf { it.status != BatteryStatus.DISCONNECTED }
+            val anyCharging = leftBat?.status == BatteryStatus.CHARGING ||
+                rightBat?.status == BatteryStatus.CHARGING
+
+            val textParts = buildList {
+                if (leftBat != null && rightBat != null && leftBat.level == rightBat.level) {
+                    add("${leftBat.level}%")
+                } else {
+                    leftBat?.let { add("L ${it.level}%") }
+                    rightBat?.let { add("R ${it.level}%") }
+                }
+                caseBat?.let { add("Case ${it.level}%") }
+                if (anyCharging) add("Charging")
+            }.joinToString(" · ")
+
+            val cleanTitle = (airpodsName ?: config.deviceName).replace(Regex("\\s+"), " ").trim()
+            val budsRes = airpodsInstance?.model?.budsRes ?: R.drawable.airpods_4_anc_buds
+
             val updatedNotificationBuilder =
-                NotificationCompat.Builder(this, "airpods_connection_status")
-                    .setSmallIcon(R.drawable.airpods)
-                    .setContentTitle(airpodsName ?: config.deviceName).setContentText(
-                        """${
-                        batteryList?.find { it.component == BatteryComponent.LEFT }?.let {
-                            if (it.status != BatteryStatus.DISCONNECTED) {
-                                "L: ${if (it.status == BatteryStatus.CHARGING) "⚡" else ""} ${it.level}%"
-                            } else {
-                                ""
-                            }
-                        } ?: ""
-                    } ${
-                        batteryList?.find { it.component == BatteryComponent.RIGHT }?.let {
-                            if (it.status != BatteryStatus.DISCONNECTED) {
-                                "R: ${if (it.status == BatteryStatus.CHARGING) "⚡" else ""} ${it.level}%"
-                            } else {
-                                ""
-                            }
-                        } ?: ""
-                    } ${
-                        batteryList?.find { it.component == BatteryComponent.CASE }?.let {
-                            if (it.status != BatteryStatus.DISCONNECTED) {
-                                "Case: ${if (it.status == BatteryStatus.CHARGING) "⚡" else ""} ${it.level}%"
-                            } else {
-                                ""
-                            }
-                        } ?: ""
-                    }""").setContentIntent(pendingIntent).setCategory(Notification.CATEGORY_STATUS)
-                    .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true)
+                Notification.Builder(this, "airpods_connection_status")
+                    .setContentTitle(cleanTitle)
+                    .setContentText(textParts.ifEmpty { "Connected" })
+                    .setContentIntent(pendingIntent)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true)
+
+            val smallIcon = getPaddedSmallIcon(budsRes)
+            if (smallIcon != null) {
+                updatedNotificationBuilder.setSmallIcon(smallIcon)
+            } else {
+                updatedNotificationBuilder.setSmallIcon(R.drawable.airpods)
+            }
+
+            getPaddedLargeIcon(budsRes)?.let {
+                updatedNotificationBuilder.setLargeIcon(it)
+            }
 
             if (disconnectedBecauseReversed) {
                 updatedNotificationBuilder.addAction(
-                    R.drawable.ic_bluetooth, "Reconnect", PendingIntent.getService(
-                        this, 0, Intent(this, AirPodsService::class.java).apply {
-                            action = "me.kavishdevar.librepods.RECONNECT_AFTER_REVERSE"
-                        }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
+                    Notification.Action.Builder(
+                        null, "Reconnect", PendingIntent.getService(
+                            this, 0, Intent(this, AirPodsService::class.java).apply {
+                                action = "me.kavishdevar.librepods.RECONNECT_AFTER_REVERSE"
+                            }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    ).build()
                 )
+            } else {
+                val activeMode = getANC()
+                val modes = listOf(1 to "Off", 2 to "ANC", 3 to "Trans")
+                for ((modeValue, label) in modes) {
+                    val actionLabel = if (activeMode == modeValue) "• $label" else label
+                    val modeIntent = PendingIntent.getService(
+                        this,
+                        100 + modeValue,
+                        Intent(this, AirPodsService::class.java).apply {
+                            action = "me.kavishdevar.librepods.SET_ANC_MODE"
+                            putExtra("mode", modeValue)
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    updatedNotificationBuilder.addAction(
+                        Notification.Action.Builder(null, actionLabel, modeIntent).build()
+                    )
+                }
             }
 
             val updatedNotification = updatedNotificationBuilder.build()
@@ -2099,7 +2252,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             notificationManager.cancel(1)
         } else if (!connected) {
             notificationManager.cancel(2)
-        } else if (!config.bleOnlyMode && BluetoothConnectionManager.aacpSocket?.isConnected != true) {
+        } else if (!config.bleOnlyMode && !BluetoothConnectionManager.isConnected) {
             showSocketConnectionFailureNotification("BluetoothConnectionManager.aacpSocket? created, but not connected. Check logs")
         }
     }
@@ -2401,7 +2554,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 val uuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 
                 if (BluetoothDevice.ACTION_ACL_CONNECTED == action) {
-                    if (bluetoothDevice.uuids?.contains(uuid) == true) {
+                    if (bluetoothDevice.uuids?.contains(uuid) == true ||
+                        bluetoothDevice.uuids?.contains(AirohaRaceManager.AIROHA_PARCEL_UUID) == true
+                    ) {
                         val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED)
                         intent.putExtra("name", name)
                         intent.putExtra("device", bluetoothDevice)
@@ -2440,6 +2595,18 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             disconnectedBecauseReversed = false
             otherDeviceTookOver = false
             takeOver("music", manualTakeOverAfterReversed = true)
+        } else if (intent?.action == "me.kavishdevar.librepods.SET_ANC_MODE") {
+            val mode = intent.getIntExtra("mode", -1)
+            if (mode in 1..4) {
+                aacpManager.sendControlCommand(
+                    AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
+                    mode
+                )
+                ancNotification.setStatus(byteArrayOf(mode.toByte()))
+                sendANCBroadcast()
+                updateNoiseControlWidget()
+                updateNotificationContent(true, device?.name ?: config.deviceName, batteryNotification.getBattery())
+            }
         }
 
         return START_STICKY
@@ -2629,11 +2796,46 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 //        CrossDevice.isAvailable = false
     }
 
+    private var airohaRaceManager: AirohaRaceManager? = null
+
+    fun refreshAirohaSettings() {
+        airohaRaceManager?.refreshSettings()
+    }
+
+    private fun resolveAirPodsModel(
+        modelNumber: String,
+        isAiroha: Boolean
+    ): me.kavishdevar.librepods.data.AirPodsBase? {
+        return AirPodsModels.getModelByModelNumber(modelNumber)
+            ?: if (isAiroha) me.kavishdevar.librepods.data.AirPods4ANC() else null
+    }
+
+    private fun cacheAirohaMac(address: String) {
+        val current = sharedPreferences.getStringSet("airoha_macs", emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (current.add(address)) {
+            sharedPreferences.edit { putStringSet("airoha_macs", current) }
+        }
+    }
+
+    private fun isCachedAirohaMac(address: String): Boolean =
+        sharedPreferences.getStringSet("airoha_macs", emptySet())?.contains(address) == true
+
+    private fun connectAirohaRaceFallback(adapter: BluetoothAdapter, device: BluetoothDevice): Boolean {
+        if (!AirohaRaceManager.hasAirohaUuid(device)) return false
+        val mgr = airohaRaceManager ?: return false
+        Log.i(TAG, "Starting async Airoha RACE connection for ${device.address}")
+        mgr.connectAsync(adapter, device)
+        return true
+    }
+
     @SuppressLint("MissingPermission", "UnspecifiedRegisterReceiverFlag")
     fun connectToSocket(
         adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false
     ) {
-        if (BluetoothConnectionManager.aacpSocket != null && BluetoothConnectionManager.aacpSocket?.isConnected == true) return
+        if (BluetoothConnectionManager.isConnected) return
+        if (isCachedAirohaMac(device.address) && connectAirohaRaceFallback(adapter, device)) {
+            return
+        }
         Log.d(TAG, "<LogCollector:Start> Connecting to socket")
         val uuid: ParcelUuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 //        if (!isConnectedLocally) {
@@ -2641,6 +2843,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             createBluetoothSocket(adapter, device, uuid, 4097)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create BluetoothSocket: ${e.message}")
+            if (connectAirohaRaceFallback(adapter, device)) return
             showSocketConnectionFailureNotification("Failed to create Bluetooth socket: ${e.localizedMessage}")
             return
         }
@@ -2711,12 +2914,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         Log.d(
                             TAG, "<LogCollector:Complete:Failed> Socket not connected, ${e.message}"
                         )
-                        if (manual) {
-                            sendToast(
-                                "Couldn't connect to socket: ${e.localizedMessage}"
-                            )
-                        } else {
-                            showSocketConnectionFailureNotification("Couldn't connect to socket: ${e.localizedMessage}")
+                        if (!AirohaRaceManager.hasAirohaUuid(device)) {
+                            if (manual) {
+                                sendToast(
+                                    "Couldn't connect to socket: ${e.localizedMessage}"
+                                )
+                            } else {
+                                showSocketConnectionFailureNotification("Couldn't connect to socket: ${e.localizedMessage}")
+                            }
                         }
                         return@withTimeout
 //                            throw e // lol how did i not catch this before... gonna comment this line instead of removing to preserve history
@@ -2724,6 +2929,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
             }
             if (!socket.isConnected) {
+                if (connectAirohaRaceFallback(adapter, device)) return
                 Log.d(TAG, "<LogCollector:Complete:Failed> socket not connected")
                 if (manual) {
                     sendToast(
@@ -2827,6 +3033,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         } catch (e: Exception) {
             e.printStackTrace()
             Log.d(TAG, "Failed to connect to BluetoothConnectionManager.aacpSocket?: ${e.message}")
+            if (connectAirohaRaceFallback(adapter, device)) return
             showSocketConnectionFailureNotification("Failed to establish connection: ${e.localizedMessage}")
 //                isConnectedLocally = false
             this@AirPodsService.device = device
@@ -2869,12 +3076,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAirPods() {
-        if (BluetoothConnectionManager.aacpSocket == null) return
+        if (BluetoothConnectionManager.aacpSocket == null && !BluetoothConnectionManager.airohaConnected) return
         try {
             BluetoothConnectionManager.aacpSocket?.close()
         } catch(e: Exception) {
             Log.e(TAG, "error closing aacp socket ${e.message}")
         }
+        airohaRaceManager?.close()
 //        isConnectedLocally = false
         aacpManager.disconnected()
 
@@ -3102,6 +3310,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        airohaRaceManager?.destroy()
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 

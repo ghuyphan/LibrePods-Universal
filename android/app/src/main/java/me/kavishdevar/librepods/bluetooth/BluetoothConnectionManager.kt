@@ -23,10 +23,18 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.ParcelUuid
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
 
 object BluetoothConnectionManager {
     var aacpSocket: BluetoothSocket? = null
     var attSocket: BluetoothSocket? = null
+    var airohaSocket: BluetoothSocket? = null
+    @Volatile
+    var airohaConnected: Boolean = false
+    val isConnecting = MutableStateFlow(false)
+
+    val isConnected: Boolean
+        get() = (aacpSocket?.isConnected == true) || (airohaConnected && airohaSocket?.isConnected == true)
 }
 
 fun createBluetoothSocket(

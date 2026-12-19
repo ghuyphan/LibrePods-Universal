@@ -66,7 +66,7 @@ fun BatteryView(
     val rightLevel = right?.level ?: 0
     val caseLevel = case?.level ?: 0
 
-    val isSingleDisplay = left?.status == right?.status && (leftLevel - rightLevel) in -3..3
+    val isSingleDisplay = left?.status == right?.status && leftLevel == rightLevel
 
     Box(
         modifier = Modifier.fillMaxWidth(),

@@ -67,6 +67,11 @@ android {
             }
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
+            ndk {
+                abiFilters += "arm64-v8a"
             }
             defaultConfig {
                 minSdk = 33
@@ -75,6 +80,11 @@ android {
         debug {
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
+            ndk {
+                abiFilters += "arm64-v8a"
             }
             versionNameSuffix = "-debug"
             defaultConfig {
@@ -118,7 +128,7 @@ android {
         }
     }
 
-    ndkVersion = "30.0.14904198"
+    ndkVersion = "28.2.13676358"
 
     flavorDimensions += "env"
 }
