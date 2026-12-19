@@ -318,7 +318,10 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         logd { "Connecting RFCOMM to ${device.address} ($deviceName)" }
         runCatching { adapter.cancelDiscovery() }
 
-        val active = openRfcommSocket(device) ?: return false
+        val active = openRfcommSocket(device) ?: run {
+            Log.w(TAG, "RFCOMM connect failed for ${device.address}")
+            return false
+        }
         val (inStream, outStream) = try {
             active.inputStream to active.outputStream
         } catch (_: Exception) {

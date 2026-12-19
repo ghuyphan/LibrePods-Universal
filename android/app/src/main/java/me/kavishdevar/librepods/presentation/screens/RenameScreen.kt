@@ -35,8 +35,12 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -44,6 +48,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
+import kotlinx.coroutines.delay
 import me.kavishdevar.librepods.presentation.components.StyledInputField
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
@@ -75,12 +80,30 @@ fun RenameScreen(viewModel: AirPodsViewModel) {
     ) {
         Spacer(modifier = Modifier.height(topPadding))
 
-        val name = sharedPreferences.getString("name", "")?: ""
-        val textFieldState = rememberTextFieldState(initialText = name)
+        val initialName = remember { sharedPreferences.getString("name", "") ?: "" }
+        val textFieldState = rememberTextFieldState(initialText = initialName)
+        var lastCommitted by remember { mutableStateOf(initialName.trim()) }
 
+        fun commitName(raw: String) {
+            val clean = raw.trim()
+            if (clean.isEmpty() || clean == lastCommitted) return
+            lastCommitted = clean
+            sharedPreferences.edit { putString("name", clean) }
+            viewModel.setName(clean)
+        }
+
+        // Debounce firmware NVKEY/AT writes so typing doesn't spam flash memory per keystroke.
         LaunchedEffect(textFieldState.text) {
-            sharedPreferences.edit {putString("name", textFieldState.text as String?)}
-            viewModel.setName(textFieldState.text.toString())
+            val pending = textFieldState.text.toString()
+            if (pending.trim() == lastCommitted || pending.isBlank()) return@LaunchedEffect
+            delay(1000)
+            commitName(pending)
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                commitName(textFieldState.text.toString())
+            }
         }
 
         StyledInputField(
