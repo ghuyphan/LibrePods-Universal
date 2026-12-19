@@ -313,6 +313,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         isConnected = true
         BluetoothConnectionManager.airohaSocket = active
         BluetoothConnectionManager.airohaConnected = true
+        BluetoothConnectionManager.replicaVendorLabel.value = "Airoha / TigerBuilder"
 
         startReader(active)
         Log.i(TAG, "RFCOMM connected to ${device.address}")
@@ -434,6 +435,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
         val version3 = listOfNotNull(fotaCompany, fotaModule).joinToString(" / ")
         val hwRev = detectChipLabel(fotaModule, build)
         Log.i(TAG, "FOTA info: chip='$hwRev' fw='$fw' company='$fotaCompany' module='$fotaModule' build='$build'")
+        BluetoothConnectionManager.replicaVendorLabel.value = "Airoha / TigerBuilder · $hwRev"
 
         emitInfo(name, model, "Airoha / TigerBuilder", serial, fw, build, leftSerial, rightSerial, version3, hwRev)
         if (lastBatteryKey == -1L) readTwsBatteryFallback()
@@ -802,6 +804,7 @@ class AirohaRaceManager(private val callbacks: Callbacks) {
             waiters.clear()
             BluetoothConnectionManager.airohaConnected = false
             BluetoothConnectionManager.airohaSocket = null
+            BluetoothConnectionManager.replicaVendorLabel.value = null
             BluetoothConnectionManager.isConnecting.value = false
             socket = null
             inputStream = null

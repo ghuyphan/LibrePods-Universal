@@ -76,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.center
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
@@ -318,6 +319,34 @@ fun AirPodsSettingsScreen(
             }
 
             item(key = "battery") {
+                val replicaLabel by me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager.replicaVendorLabel.collectAsState()
+                if (replicaLabel != null) {
+                    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                    val bannerBg = if (isDark) Color(0xFF4A3714) else Color(0xFFFFF3CD)
+                    val bannerTitle = if (isDark) Color(0xFFFFD580) else Color(0xFF664D03)
+                    val bannerBody = if (isDark) Color(0xFFFFE9BD) else Color(0xFF7A5B0A)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                            .background(bannerBg, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Column {
+                            Text(
+                                text = "Third-party earbuds detected",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = bannerTitle
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "$replicaLabel — not genuine Apple AirPods. Apple-only features are unavailable.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = bannerBody
+                            )
+                        }
+                    }
+                }
                 BatteryView(
                     batteryList = state.battery,
                     budsRes = state.instance?.model?.budsRes ?: R.drawable.airpods_pro_2_buds,

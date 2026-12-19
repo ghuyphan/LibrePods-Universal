@@ -31,6 +31,7 @@ object BluetoothConnectionManager {
     var airohaSocket: BluetoothSocket? = null
     @Volatile
     var airohaConnected: Boolean = false
+    val replicaVendorLabel = MutableStateFlow<String?>(null)
     val isConnecting = MutableStateFlow(false)
 
     val isConnected: Boolean

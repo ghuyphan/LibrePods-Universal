@@ -15,15 +15,9 @@
 </picture>
 
 <div align="center" style="margin: 20px 0px;">
-<a href="https://github.com/ghuyphan/LibrePods-Universal/releases/latest">
-  <img src="https://img.shields.io/github/v/release/ghuyphan/LibrePods-Universal?label=Fork%20Release" />
-</a>
-<a href="https://github.com/ghuyphan/LibrePods-Universal/issues">
-  <img src="https://img.shields.io/github/issues/ghuyphan/LibrePods-Universal" />
-</a>
-<a href="https://github.com/librepods-org/librepods">
-  <img src="https://img.shields.io/badge/Upstream-librepods--org%2Flibrepods-blue" />
-</a>
+<a href="https://github.com/ghuyphan/LibrePods-Universal/releases/latest"><img src="https://img.shields.io/github/v/release/ghuyphan/LibrePods-Universal?label=Fork%20Release" alt="Fork Release" /></a>
+<a href="https://github.com/ghuyphan/LibrePods-Universal/issues"><img src="https://img.shields.io/github/issues/ghuyphan/LibrePods-Universal" alt="Issues" /></a>
+<a href="https://github.com/librepods-org/librepods"><img src="https://img.shields.io/badge/Upstream-librepods--org%2Flibrepods-blue" alt="Upstream" /></a>
 </div>
 
 # What is LibrePods?
@@ -39,7 +33,11 @@ This is an unofficial **GPL-3.0** fork of [`librepods-org/librepods`](https://gi
 - **Airoha / TigerBuilder (FlyCC) replicas** advertising SPP UUID `00000000-0000-0000-0099-aabbccddeeff` — auto-fallback when L2CAP `0x1001` is rejected, with MAC caching (`airoha_macs`) for faster reconnects:
   - `AB1561M` / `AB1562x` / `AB1562AE` / `AB1562E` / `AB1563E` / `AB1571AM` (e.g., `S505`, `S605`, `S62`, `S705`, `S865`, `H20`, `H25`)
   - *Tested live on hardware: `AB1563E` (`S62_cc pro`, fw `31.6.62.17`, model `A3059`).*
-  - *Not supported: Huilian (StarFun), HR (BullSuper), Bluetrum, Jieli.*
+- **Replica ecosystem check (other chips):**
+  - **HR / BullSuper (`AT+` over SPP `0x1101`)** — straightforward ASCII protocol (battery `AT+CC`, ANC `AT+CE`, ear detection `AT+CD`, CA `AT+VAD`, head gestures `AT+HEAD`); planned next.
+  - **Huilian / StarFun (`0xC0` over SPP `0x1101`, e.g. `247`/`277`/`377`/`377H3`)** — requires 16-bit LFSR handshake (`poly 0xD103`) + CRC-8/MAXIM & CRC-16/CCITT; not implemented yet.
+  - **Bluetrum (`BT892x`/`BT893x` over SPP `0x1101`)** — mostly RAM-only EQ/ANC without battery, gesture, or popup telemetry; not implemented yet.
+  - *Because these three share generic SPP UUID `0x1101` with non-earbud devices, future auto-fallback will only probe them if the device also advertises Apple's AACP UUID (`74ec2172-...`) and rejects L2CAP `0x1001`.*
 
 ### What’s Added in This Fork
 - **Auto-mapped YFY RACE backend (`AirohaRaceManager.kt`):**
